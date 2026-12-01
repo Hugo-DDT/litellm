@@ -141,6 +141,18 @@ class BaseImageEditConfig(ABC):
     ) -> ImageResponse:
         pass
 
+    def rejected_image_edit_retry(
+        self,
+        *,
+        error: BaseException,
+        model: str,
+        prompt: str | None,
+        image: FileTypes | Sequence[FileTypes | None] | None,
+        optional_params: Mapping[str, object],
+        api_base: str | None,
+    ) -> tuple[str, Mapping[str, object]] | None:
+        return None
+
     def get_request_count(self, model: str, image_edit_optional_request_params: Mapping[str, object]) -> int:
         """
         Number of identical upstream requests the handler sends and merges into one response.

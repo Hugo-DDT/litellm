@@ -1,14 +1,17 @@
 import json
+from collections.abc import Callable
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
-
+import litellm
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.openrouter.common_utils import OpenRouterException
 from litellm.llms.openrouter.image_generation.transformation import (
     OpenRouterImageGenerationConfig,
 )
-from litellm.llms.openrouter.common_utils import OpenRouterException
 from litellm.types.utils import ImageResponse
 
 
@@ -288,9 +291,7 @@ class TestOpenRouterImageGenerationTransformation:
                         "role": "assistant",
                         "images": [
                             {
-                                "image_url": {
-                                    "url": "data:image/png;base64,iVBORw0KGgoAAAANS"
-                                },
+                                "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANS"},
                                 "index": 0,
                                 "type": "image_url",
                             }
@@ -436,12 +437,7 @@ class TestOpenRouterImageGenerationTransformation:
         # Check cost
         assert hasattr(result, "_hidden_params")
         assert "additional_headers" in result._hidden_params
-        assert (
-            result._hidden_params["additional_headers"][
-                "llm_provider-x-litellm-response-cost"
-            ]
-            == 0.0387243
-        )
+        assert result._hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"] == 0.0387243
 
         # Check cost details
         assert "response_cost_details" in result._hidden_params
@@ -461,16 +457,12 @@ class TestOpenRouterImageGenerationTransformation:
                         "role": "assistant",
                         "images": [
                             {
-                                "image_url": {
-                                    "url": "data:image/png;base64,image1data"
-                                },
+                                "image_url": {"url": "data:image/png;base64,image1data"},
                                 "index": 0,
                                 "type": "image_url",
                             },
                             {
-                                "image_url": {
-                                    "url": "data:image/png;base64,image2data"
-                                },
+                                "image_url": {"url": "data:image/png;base64,image2data"},
                                 "index": 1,
                                 "type": "image_url",
                             },
@@ -565,9 +557,7 @@ class TestOpenRouterImageGenerationTransformation:
                 encoding=None,
             )
 
-        assert "Error transforming OpenRouter image generation response" in str(
-            exc_info.value
-        )
+        assert "Error transforming OpenRouter image generation response" in str(exc_info.value)
 
     def test_get_error_class(self):
         """Test that get_error_class returns OpenRouterException."""
@@ -627,12 +617,8 @@ def test_transform_image_generation_response_without_usable_image_url_has_no_ima
         ("https://example.com/a.png", (None, "https://example.com/a.png")),
     ],
 )
-def test_transform_image_generation_response_maps_one_image_url(
-    url: str, expected: tuple[str | None, str | None]
-):
-    response = _transform_generation_response(
-        {"choices": [{"message": {"images": [{"image_url": {"url": url}}]}}]}
-    )
+def test_transform_image_generation_response_maps_one_image_url(url: str, expected: tuple[str | None, str | None]):
+    response = _transform_generation_response({"choices": [{"message": {"images": [{"image_url": {"url": url}}]}}]})
 
     assert [(image.b64_json, image.url) for image in response.data] == [expected]
 
@@ -658,8 +644,236 @@ def test_transform_image_generation_response_wraps_malformed_payloads_without_ec
         _transform_generation_response(payload)
 
     message = str(exc_info.value)
-    assert message.startswith(
-        "Error transforming OpenRouter image generation response: "
-    )
+    assert message.startswith("Error transforming OpenRouter image generation response: ")
     assert "input_value" not in message
     assert exc_info.value.status_code == 500
+
+
+_IMAGE_ONLY_MODEL: Final = "openai/gpt-image-2.6-sunburst"
+_CHAT_IMAGE_MODEL: Final = "google/gemini-2.5-flash-image"
+_API_BASE: Final = "https://openrouter.ai/api/v1"
+_IMAGE_ONLY_REJECTION: Final = (
+    "vendor/new-image is an image generation model and cannot be used with the "
+    "chat/completions endpoint. Use the /api/v1/images endpoint instead."
+)
+
+
+def _generation_calls(
+    model: str,
+    respond: Callable[[httpx.Request], httpx.Response],
+    *,
+    prompt: str,
+    n: int | None = None,
+    size: str | None = None,
+    quality: str | None = None,
+) -> tuple[ImageResponse, tuple[httpx.Request, ...]]:
+    sent: list[httpx.Request] = []  # mutable-ok: MockTransport records each outbound request
+
+    def record(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return respond(request)
+
+    response: Final = litellm.image_generation(
+        model=f"openrouter/{model}",
+        prompt=prompt,
+        n=n,
+        size=size,
+        quality=quality,
+        api_key="test-key",
+        api_base=_API_BASE,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(record))),
+    )
+    return response, tuple(sent)
+
+
+def test_image_only_generation_posts_prompt_to_the_images_api_and_returns_the_picture() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/images"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"url": "https://cdn.example/cabin.png"}],
+                    "usage": {"prompt_tokens": 4, "completion_tokens": 80, "total_tokens": 84, "cost": 0.02},
+                    "model": _IMAGE_ONLY_MODEL,
+                },
+            )
+        return httpx.Response(404, json={"error": {"message": "wrong endpoint", "code": 404}})
+
+    response, sent = _generation_calls(
+        _IMAGE_ONLY_MODEL,
+        respond,
+        prompt="A small red cabin beside a lake",
+        n=1,
+        size="1024x1024",
+        quality="high",
+    )
+
+    assert [request.url.path for request in sent] == ["/api/v1/images"]
+    assert json.loads(sent[0].content) == {
+        "model": _IMAGE_ONLY_MODEL,
+        "prompt": "A small red cabin beside a lake",
+        "n": 1,
+        "size": "1024x1024",
+        "quality": "high",
+    }
+    assert [(image.b64_json, image.url) for image in response.data] == [(None, "https://cdn.example/cabin.png")]
+    assert response.usage is not None
+    assert response.usage.input_tokens == 4
+    assert response.usage.output_tokens == 80
+    assert response.usage.total_tokens == 84
+    assert response._hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"] == 0.02
+    assert response._hidden_params["model"] == _IMAGE_ONLY_MODEL
+
+
+def test_images_api_generation_response_maps_base64_usage_and_cost() -> None:
+    response: Final = _transform_generation_response(
+        {
+            "created": 1748372400,
+            "data": [{"b64_json": "aGVsbG8", "media_type": "image/png"}],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": 4175,
+                "total_tokens": 4175,
+                "cost": 0.04,
+                "cost_details": {"upstream_inference_cost": 0.04},
+            },
+            "model": _IMAGE_ONLY_MODEL,
+        }
+    )
+
+    assert [(image.b64_json, image.url) for image in response.data] == [("aGVsbG8", None)]
+    assert response.usage is not None
+    assert response.usage.input_tokens == 0
+    assert response.usage.output_tokens == 4175
+    assert response.usage.total_tokens == 4175
+    assert response.usage.input_tokens_details.text_tokens == 0
+    assert response.usage.input_tokens_details.image_tokens == 0
+    assert response._hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"] == 0.04
+    assert response._hidden_params["response_cost_details"]["upstream_inference_cost"] == 0.04
+    assert response._hidden_params["model"] == _IMAGE_ONLY_MODEL
+
+
+def test_unknown_image_only_model_retries_the_images_api_after_the_chat_rejection() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(404, json={"error": {"message": _IMAGE_ONLY_REJECTION, "code": 404}})
+        return httpx.Response(200, json={"data": [{"b64_json": "retry-bytes"}]})
+
+    response, sent = _generation_calls("vendor/new-image", respond, prompt="a red cabin", size="1024x1024")
+
+    assert [request.url.path for request in sent] == ["/api/v1/chat/completions", "/api/v1/images"]
+    assert json.loads(sent[1].content) == {
+        "model": "vendor/new-image",
+        "prompt": "a red cabin",
+        "aspect_ratio": "1:1",
+    }
+    assert [(image.b64_json, image.url) for image in response.data] == [("retry-bytes", None)]
+
+
+def test_an_unrelated_chat_404_is_not_retried_on_the_images_api() -> None:
+    sent: list[httpx.Request] = []  # mutable-ok: MockTransport records each outbound request
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(404, json={"error": {"message": "model not found", "code": 404}})
+
+    with pytest.raises(Exception, match="model not found"):
+        litellm.image_generation(
+            model="openrouter/vendor/missing",
+            prompt="a red cabin",
+            api_key="test-key",
+            api_base=_API_BASE,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        )
+
+    assert [request.url.path for request in sent] == ["/api/v1/chat/completions"]
+
+
+def test_chat_image_model_still_posts_a_user_message_to_chat_completions() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"images": [{"image_url": {"url": "https://cdn.example/lake.png"}}]}}],
+                "model": _CHAT_IMAGE_MODEL,
+            },
+        )
+
+    response, sent = _generation_calls(_CHAT_IMAGE_MODEL, respond, prompt="a lake")
+
+    assert [request.url.path for request in sent] == ["/api/v1/chat/completions"]
+    assert json.loads(sent[0].content) == {
+        "model": _CHAT_IMAGE_MODEL,
+        "messages": [{"role": "user", "content": "a lake"}],
+    }
+    assert [(image.b64_json, image.url) for image in response.data] == [(None, "https://cdn.example/lake.png")]
+
+
+def test_catalog_flag_sends_an_unlisted_model_straight_to_the_images_api(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openrouter/vendor/picture",
+        {
+            "litellm_provider": "openrouter",
+            "mode": "image_generation",
+            "supports_openrouter_images_api": True,
+        },
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [{"b64_json": "flagged"}]})
+
+    response, sent = _generation_calls("vendor/picture", respond, prompt="a flag")
+
+    assert [request.url.path for request in sent] == ["/api/v1/images"]
+    assert json.loads(sent[0].content) == {"model": "vendor/picture", "prompt": "a flag"}
+    assert response.data[0].b64_json == "flagged"
+
+
+def test_catalog_flag_false_keeps_a_known_image_only_model_on_chat(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openrouter/openai/gpt-image-2.6-sunburst",
+        {
+            "litellm_provider": "openrouter",
+            "mode": "image_generation",
+            "supports_openrouter_images_api": False,
+        },
+    )
+    url: Final = OpenRouterImageGenerationConfig().get_complete_url(
+        api_base=_API_BASE,
+        api_key="test-key",
+        model=_IMAGE_ONLY_MODEL,
+        optional_params={},
+        litellm_params={},
+    )
+
+    assert url == f"{_API_BASE}/chat/completions"
+
+
+def test_image_only_generation_rewrites_a_chat_completions_base_to_images() -> None:
+    url: Final = OpenRouterImageGenerationConfig().get_complete_url(
+        api_base=f"{_API_BASE}/chat/completions",
+        api_key="test-key",
+        model=_IMAGE_ONLY_MODEL,
+        optional_params={},
+        litellm_params={},
+    )
+
+    assert url == f"{_API_BASE}/images"
+
+
+def test_image_only_generation_uses_the_default_images_url() -> None:
+    url: Final = OpenRouterImageGenerationConfig().get_complete_url(
+        api_base=None,
+        api_key="test-key",
+        model=_IMAGE_ONLY_MODEL,
+        optional_params={},
+        litellm_params={},
+    )
+
+    assert url == "https://openrouter.ai/api/v1/images"

@@ -35,12 +35,22 @@ from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, set_hidden_params
-from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.image_generation.transformation import (
     BaseImageGenerationConfig,
 )
 from litellm.llms.openrouter.common_utils import OpenRouterException
+from litellm.llms.openrouter.images_api import (
+    apply_images_api_response,
+    images_api_generation_body,
+    images_api_generation_params,
+    is_images_api_payload,
+    is_openrouter_image_only_rejection,
+    openrouter_generation_url,
+    openrouter_images_url,
+    supported_image_generation_params,
+    uses_openrouter_images_api,
+)
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -76,17 +86,7 @@ class OpenRouterImageGenerationConfig(BaseImageGenerationConfig):
     """
 
     def get_supported_openai_params(self, model: str) -> list[OpenAIImageGenerationOptionalParams]:
-        """
-        Get supported OpenAI parameters for OpenRouter image generation.
-
-        Since OpenRouter uses chat completions for image generation,
-        we support standard image generation params.
-        """
-        return [
-            "size",
-            "quality",
-            "n",
-        ]
+        return list(supported_image_generation_params(model))
 
     def map_openai_params(
         self,
@@ -102,6 +102,14 @@ class OpenRouterImageGenerationConfig(BaseImageGenerationConfig):
         - size -> image_config.aspect_ratio
         - quality -> image_config.image_size
         """
+        if uses_openrouter_images_api(model):
+            return dict(
+                images_api_generation_params(
+                    non_default_params,  # pyright: ignore[reportUnknownArgumentType] # map_openai_params still receives an untyped dict
+                    drop_params,
+                )
+            )
+
         supported_params: Final = self.get_supported_openai_params(model)
 
         for key, value in non_default_params.items():
@@ -267,13 +275,23 @@ class OpenRouterImageGenerationConfig(BaseImageGenerationConfig):
         """
         Get the complete URL for OpenRouter image generation.
 
-        OpenRouter uses chat completions endpoint for image generation.
-        Default: https://openrouter.ai/api/v1/chat/completions
+        Chat image models use chat completions. Image-only models use /images.
         """
-        if api_base:
-            return ensure_api_route(api_base, "chat/completions")
+        return openrouter_generation_url(api_base, model)
 
-        return "https://openrouter.ai/api/v1/chat/completions"
+    def rejected_image_generation_retry(
+        self,
+        *,
+        error: BaseException,
+        model: str,
+        prompt: str,
+        optional_params: Mapping[str, object],
+        api_base: object,
+    ) -> tuple[str, Mapping[str, object]] | None:
+        if uses_openrouter_images_api(model) or not is_openrouter_image_only_rejection(error):
+            return None
+        base: Final = api_base if isinstance(api_base, str) else None
+        return openrouter_images_url(base), images_api_generation_body(model, prompt, optional_params)
 
     def validate_environment(
         self,
@@ -314,6 +332,9 @@ class OpenRouterImageGenerationConfig(BaseImageGenerationConfig):
         Returns:
             dict: Request body in chat completion format with image_config
         """
+        if uses_openrouter_images_api(model):
+            return dict(images_api_generation_body(model, prompt, optional_params))
+
         request_body: Final[dict[str, object]] = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
@@ -372,6 +393,9 @@ class OpenRouterImageGenerationConfig(BaseImageGenerationConfig):
             model_response.data = []
 
         try:
+            if is_images_api_payload(response_json):
+                return apply_images_api_response(model, response_json, model_response)
+
             response_object: Final = _JSON_DICT.validate_python(response_json)
             choices: Final = _JSON_OBJECTS.validate_python(response_object.get("choices", []))
 

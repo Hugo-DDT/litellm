@@ -7721,13 +7721,35 @@ class BaseLLMHTTPHandler:
                     stream=stream,
                 )
             if json_body:
-                return sync_httpx_client.post(
-                    url=api_base,
-                    headers=headers,
-                    json=data,
-                    timeout=timeout,
-                    stream=stream,
-                )
+                try:
+                    return sync_httpx_client.post(
+                        url=api_base,
+                        headers=headers,
+                        json=data,
+                        timeout=timeout,
+                        stream=stream,
+                    )
+                except Exception as error:  # noqa: BLE001  # one images-api retry for an image-only edit rejected by chat
+                    if stream:
+                        raise
+                    recovered: Final = image_edit_provider_config.rejected_image_edit_retry(
+                        error=error,
+                        model=model,
+                        prompt=prompt,
+                        image=image,
+                        optional_params=image_edit_optional_request_params,  # pyright: ignore[reportUnknownArgumentType] # legacy handler params are untyped dicts
+                        api_base=litellm_params.api_base,
+                    )
+                    if recovered is None:
+                        raise
+                    retry_url, retry_body = recovered
+                    return sync_httpx_client.post(  # pyright: ignore[reportUnknownMemberType] # legacy post signature has untyped parameters
+                        url=retry_url,
+                        headers=headers,
+                        json=dict(retry_body),
+                        timeout=timeout,
+                        stream=False,
+                    )
             return sync_httpx_client.post(
                 url=api_base,
                 headers=headers,
@@ -7861,13 +7883,35 @@ class BaseLLMHTTPHandler:
                     stream=stream,
                 )
             if json_body:
-                return await async_httpx_client.post(
-                    url=api_base,
-                    headers=headers,
-                    json=data,
-                    timeout=timeout,
-                    stream=stream,
-                )
+                try:
+                    return await async_httpx_client.post(
+                        url=api_base,
+                        headers=headers,
+                        json=data,
+                        timeout=timeout,
+                        stream=stream,
+                    )
+                except Exception as error:  # noqa: BLE001  # one images-api retry for an image-only edit rejected by chat
+                    if stream:
+                        raise
+                    recovered: Final = image_edit_provider_config.rejected_image_edit_retry(
+                        error=error,
+                        model=model,
+                        prompt=prompt,
+                        image=image,
+                        optional_params=image_edit_optional_request_params,  # pyright: ignore[reportUnknownArgumentType] # legacy handler params are untyped dicts
+                        api_base=litellm_params.api_base,
+                    )
+                    if recovered is None:
+                        raise
+                    retry_url, retry_body = recovered
+                    return await async_httpx_client.post(  # pyright: ignore[reportUnknownMemberType] # legacy post signature has untyped parameters
+                        url=retry_url,
+                        headers=headers,
+                        json=dict(retry_body),
+                        timeout=timeout,
+                        stream=False,
+                    )
             return await async_httpx_client.post(
                 url=api_base,
                 headers=headers,
@@ -8008,20 +8052,36 @@ class BaseLLMHTTPHandler:
         )
 
         def send() -> httpx.Response:
-            if image_generation_provider_config.use_multipart_form_data():
+            def post(url: str, body: Mapping[str, object]) -> httpx.Response:
+                if image_generation_provider_config.use_multipart_form_data():
+                    return sync_httpx_client.post(
+                        url=url,
+                        headers=headers,
+                        data=body,
+                        files={"none": ""},  # Forces multipart/form-data
+                        timeout=timeout,
+                    )
                 return sync_httpx_client.post(
-                    url=api_base,
+                    url=url,
                     headers=headers,
-                    data=data,
-                    files={"none": ""},  # Forces multipart/form-data
+                    json=body,
                     timeout=timeout,
                 )
-            return sync_httpx_client.post(
-                url=api_base,
-                headers=headers,
-                json=data,
-                timeout=timeout,
-            )
+
+            try:
+                return post(api_base, data)
+            except Exception as error:  # noqa: BLE001  # one images-api retry for an image-only model rejected by chat
+                recovered: Final = image_generation_provider_config.rejected_image_generation_retry(
+                    error=error,
+                    model=model,
+                    prompt=prompt,
+                    optional_params=image_generation_optional_request_params,  # pyright: ignore[reportUnknownArgumentType] # legacy handler params are untyped dicts
+                    api_base=litellm_params.get("api_base"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType] # legacy litellm_params dict
+                )
+                if recovered is None:
+                    raise
+                retry_url, retry_body = recovered
+                return post(retry_url, retry_body)
 
         responses, failure = split_outcomes(
             run_concurrently(
@@ -8125,20 +8185,36 @@ class BaseLLMHTTPHandler:
         )
 
         async def send() -> httpx.Response:
-            if image_generation_provider_config.use_multipart_form_data():
+            async def post(url: str, body: Mapping[str, object]) -> httpx.Response:
+                if image_generation_provider_config.use_multipart_form_data():
+                    return await async_httpx_client.post(
+                        url=url,
+                        headers=headers,
+                        data=body,
+                        files={"none": ""},  # Forces multipart/form-data
+                        timeout=timeout,
+                    )
                 return await async_httpx_client.post(
-                    url=api_base,
+                    url=url,
                     headers=headers,
-                    data=data,
-                    files={"none": ""},  # Forces multipart/form-data
+                    json=body,
                     timeout=timeout,
                 )
-            return await async_httpx_client.post(
-                url=api_base,
-                headers=headers,
-                json=data,
-                timeout=timeout,
-            )
+
+            try:
+                return await post(api_base, data)
+            except Exception as error:  # noqa: BLE001  # one images-api retry for an image-only model rejected by chat
+                recovered: Final = image_generation_provider_config.rejected_image_generation_retry(
+                    error=error,
+                    model=model,
+                    prompt=prompt,
+                    optional_params=image_generation_optional_request_params,  # pyright: ignore[reportUnknownArgumentType] # legacy handler params are untyped dicts
+                    api_base=litellm_params.get("api_base"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType] # legacy litellm_params dict
+                )
+                if recovered is None:
+                    raise
+                retry_url, retry_body = recovered
+                return await post(retry_url, retry_body)
 
         request_count: Final = image_generation_provider_config.get_request_count(
             model,

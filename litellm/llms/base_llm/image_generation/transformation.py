@@ -127,6 +127,17 @@ class BaseImageGenerationConfig(ABC):
             json_mode=json_mode,
         )
 
+    def rejected_image_generation_retry(
+        self,
+        *,
+        error: BaseException,
+        model: str,
+        prompt: str,
+        optional_params: Mapping[str, object],
+        api_base: object,
+    ) -> tuple[str, Mapping[str, object]] | None:
+        return None
+
     def get_request_count(self, model: str, optional_params: Mapping[str, object]) -> int:
         """
         Number of identical upstream requests the handler sends and merges into one response.

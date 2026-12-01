@@ -1,12 +1,15 @@
 import base64
 import json
+from collections.abc import Callable
 from io import BytesIO
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
-
+import litellm
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.openrouter.common_utils import OpenRouterException
 from litellm.llms.openrouter.image_edit.transformation import (
     OpenRouterImageEditConfig,
@@ -191,9 +194,7 @@ class TestOpenRouterImageEditTransformation:
 
     @patch("litellm.llms.openrouter.image_edit.transformation.litellm")
     @patch("litellm.llms.openrouter.image_edit.transformation.get_secret_str")
-    def test_validate_environment_missing_api_key_raises(
-        self, mock_get_secret, mock_litellm
-    ):
+    def test_validate_environment_missing_api_key_raises(self, mock_get_secret, mock_litellm):
         """Test that validate_environment raises ValueError when no API key is available."""
         mock_get_secret.return_value = None
         mock_litellm.api_key = None
@@ -336,9 +337,7 @@ class TestOpenRouterImageEditTransformation:
                         "role": "assistant",
                         "images": [
                             {
-                                "image_url": {
-                                    "url": "data:image/png;base64,iVBORw0KGgoAAAANS"
-                                },
+                                "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANS"},
                                 "type": "image_url",
                             }
                         ],
@@ -455,12 +454,7 @@ class TestOpenRouterImageEditTransformation:
         assert result.usage.input_tokens_details.text_tokens == 42
 
         # Check cost
-        assert (
-            result._hidden_params["additional_headers"][
-                "llm_provider-x-litellm-response-cost"
-            ]
-            == 0.05
-        )
+        assert result._hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"] == 0.05
 
         # Check cost details
         assert result._hidden_params["response_cost_details"]["input_cost"] == 0.01
@@ -556,3 +550,103 @@ class TestOpenRouterImageEditTransformation:
         """Test that unsupported image type raises ValueError."""
         with pytest.raises(ValueError, match="Unsupported image type"):
             self.config._read_image_bytes("not_an_image")  # type: ignore
+
+
+_IMAGE_ONLY_MODEL: Final = "openai/gpt-image-2.6-sunburst"
+_CHAT_IMAGE_MODEL: Final = "google/gemini-2.5-flash-image"
+_API_BASE: Final = "https://openrouter.ai/api/v1"
+_SOURCE_PNG: Final = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+_MODALITY_REJECTION: Final = "No endpoints found that support the requested output modalities: image, text"
+
+
+def _edit_calls(
+    model: str,
+    respond: Callable[[httpx.Request], httpx.Response],
+    *,
+    prompt: str,
+    image: bytes = _SOURCE_PNG,
+) -> tuple[ImageResponse, tuple[httpx.Request, ...]]:
+    sent: list[httpx.Request] = []  # mutable-ok: MockTransport records each outbound request
+
+    def record(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return respond(request)
+
+    response: Final = litellm.image_edit(
+        model=f"openrouter/{model}",
+        prompt=prompt,
+        image=image,
+        api_key="test-key",
+        api_base=_API_BASE,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(record))),
+    )
+    return response, tuple(sent)
+
+
+def test_image_only_edit_posts_input_references_to_the_images_api() -> None:
+    encoded: Final = base64.b64encode(_SOURCE_PNG).decode("utf-8")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/images"):
+            return httpx.Response(200, json={"data": [{"b64_json": "edited"}], "usage": {"cost": 0.03}})
+        return httpx.Response(404, json={"error": {"message": "wrong endpoint", "code": 404}})
+
+    response, sent = _edit_calls(_IMAGE_ONLY_MODEL, respond, prompt="Add a sunset")
+
+    assert [request.url.path for request in sent] == ["/api/v1/images"]
+    assert json.loads(sent[0].content) == {
+        "model": _IMAGE_ONLY_MODEL,
+        "prompt": "Add a sunset",
+        "input_references": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}}],
+    }
+    assert response.data[0].b64_json == "edited"
+    assert response._hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"] == 0.03
+
+
+def test_chat_image_edit_still_posts_the_source_image_to_chat_completions() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"images": [{"image_url": {"url": "https://cdn.example/edited.png"}}]}}],
+                "model": _CHAT_IMAGE_MODEL,
+            },
+        )
+
+    response, sent = _edit_calls(_CHAT_IMAGE_MODEL, respond, prompt="Add a sunset")
+    body: Final = json.loads(sent[0].content)
+
+    assert [request.url.path for request in sent] == ["/api/v1/chat/completions"]
+    assert body["model"] == _CHAT_IMAGE_MODEL
+    assert body["modalities"] == ["image", "text"]
+    assert body["messages"][0]["content"][1] == {"type": "text", "text": "Add a sunset"}
+    assert response.data[0].url == "https://cdn.example/edited.png"
+
+
+def test_unknown_image_only_edit_retries_the_images_api_after_the_modality_rejection() -> None:
+    encoded: Final = base64.b64encode(_SOURCE_PNG).decode("utf-8")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(404, json={"error": {"message": _MODALITY_REJECTION, "code": 404}})
+        return httpx.Response(200, json={"data": [{"url": "https://cdn.example/retried.png"}]})
+
+    response, sent = _edit_calls("vendor/new-image", respond, prompt="Add a sunset")
+
+    assert [request.url.path for request in sent] == ["/api/v1/chat/completions", "/api/v1/images"]
+    assert json.loads(sent[1].content) == {
+        "model": "vendor/new-image",
+        "prompt": "Add a sunset",
+        "input_references": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}}],
+    }
+    assert response.data[0].url == "https://cdn.example/retried.png"
+
+
+def test_image_only_edit_rewrites_a_chat_completions_base_to_images() -> None:
+    url: Final = OpenRouterImageEditConfig().get_complete_url(
+        model=_IMAGE_ONLY_MODEL,
+        api_base=f"{_API_BASE}/chat/completions",
+        litellm_params={},
+    )
+
+    assert url == f"{_API_BASE}/images"

@@ -52,10 +52,19 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm.images.utils import ImageEditRequestUtils
-from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
 from litellm.llms.openrouter.common_utils import OpenRouterException
+from litellm.llms.openrouter.images_api import (
+    apply_images_api_response,
+    images_api_edit_body,
+    images_api_generation_params,
+    is_images_api_payload,
+    is_openrouter_image_only_rejection,
+    openrouter_edit_url,
+    openrouter_images_url,
+    uses_openrouter_images_api,
+)
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import ImageEditOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
@@ -141,6 +150,18 @@ class OpenRouterImageEditConfig(BaseImageEditConfig):
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:
+        if uses_openrouter_images_api(model):
+            return dict(
+                images_api_generation_params(
+                    {
+                        key: value
+                        for key, value in image_edit_optional_params.items()
+                        if key in ("size", "quality", "n")
+                    },
+                    True,
+                )
+            )
+
         supported_params: Final = self.get_supported_openai_params(model)
         mapped_params: Final[dict[str, object]] = {}
         image_config: Final[dict[str, str]] = {}
@@ -190,8 +211,21 @@ class OpenRouterImageEditConfig(BaseImageEditConfig):
         api_base: str | None,
         litellm_params: dict[str, object],
     ) -> str:
-        base_url: Final = api_base or get_secret_str("OPENROUTER_API_BASE") or "https://openrouter.ai/api/v1"
-        return ensure_api_route(base_url, "chat/completions")
+        return openrouter_edit_url(api_base, model)
+
+    def rejected_image_edit_retry(
+        self,
+        *,
+        error: BaseException,
+        model: str,
+        prompt: str | None,
+        image: FileTypes | Sequence[FileTypes | None] | None,
+        optional_params: Mapping[str, object],
+        api_base: str | None,
+    ) -> tuple[str, Mapping[str, object]] | None:
+        if uses_openrouter_images_api(model) or not is_openrouter_image_only_rejection(error):
+            return None
+        return openrouter_images_url(api_base), self._images_edit_body(model, prompt, image, optional_params)
 
     def transform_image_edit_request(
         self,
@@ -202,6 +236,10 @@ class OpenRouterImageEditConfig(BaseImageEditConfig):
         litellm_params: GenericLiteLLMParams,
         headers: dict[str, object],
     ) -> tuple[dict[str, object], RequestFiles]:
+        empty_files: Final = cast(RequestFiles, [])  # cast-ok: RequestFiles has no empty constructor
+        if uses_openrouter_images_api(model):
+            return dict(self._images_edit_body(model, prompt, image, image_edit_optional_request_params)), empty_files
+
         content_parts: Final[list[dict[str, object]]] = []
 
         # Add source image(s) as base64 data URLs
@@ -240,7 +278,6 @@ class OpenRouterImageEditConfig(BaseImageEditConfig):
             if key not in ("model", "messages", "modalities"):
                 request_body[key] = value
 
-        empty_files: Final = cast(RequestFiles, [])
         return request_body, empty_files
 
     def transform_image_edit_response(
@@ -262,6 +299,9 @@ class OpenRouterImageEditConfig(BaseImageEditConfig):
         model_response.data = []
 
         try:
+            if is_images_api_payload(response_json):
+                return apply_images_api_response(model, response_json, model_response)
+
             payload: Final = _OpenRouterImageEditResponseRoot.model_validate(response_json).root
             choices: Final = payload.get("choices", [])
 
@@ -400,6 +440,22 @@ class OpenRouterImageEditConfig(BaseImageEditConfig):
                 response_cost_details.update(cost_details)
 
         model_response.hidden_params["model"] = payload.get("model", model)
+
+    def _images_edit_body(
+        self,
+        model: str,
+        prompt: str | None,
+        image: FileTypes | Sequence[FileTypes | None] | None,
+        optional_params: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        images: Final = image if isinstance(image, list) else (() if image is None else (image,))
+        references: Final = tuple(self._input_reference(img) for img in images if img is not None)
+        return images_api_edit_body(model, prompt, references, optional_params)
+
+    def _input_reference(self, image: object) -> Mapping[str, object]:
+        mime_type: Final = ImageEditRequestUtils.get_image_content_type(image)
+        encoded: Final = base64.b64encode(self._read_image_bytes(image)).decode("utf-8")
+        return {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{encoded}"}}
 
     def _read_image_bytes(self, image: object) -> bytes:
         """Read raw bytes from various image input types."""
