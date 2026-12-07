@@ -237,6 +237,13 @@ class _OneUnmanagedBatchRowTable:
     async def find_first(self, *, where: Mapping[str, object]) -> object:
         return self.row if self._matches(where) else None
 
+    async def update_many(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> int:
+        if not self._matches(where):
+            return 0
+        for key, value in data.items():
+            setattr(self.row, key, value)
+        return 1
+
 
 _GEMINI_BATCH_INPUT: Final = "gs://bucket/batches/publishers/google/models/gemini-3.5-flash-lite/batch.jsonl"
 
@@ -275,6 +282,7 @@ def _unmanaged_batch_poller_setup(
         track_unmanaged_batch_cost=track_unmanaged_batch_cost,
     )
     poller.batch_processed_support_confirmed = True
+    table.poller = poller
     monkeypatch.setattr(litellm.constants, "PROXY_BATCH_POLLING_ENABLED", True, raising=False)
     monkeypatch.setattr(proxy_server_module, "scheduler", _FakeScheduler(_job_for(poller)), raising=False)
     return prisma_client, table
@@ -321,6 +329,69 @@ async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_
     )
 
     assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it
+
+
+def _finished_unmanaged_batch(status: str) -> LiteLLMBatch:
+    return LiteLLMBatch(
+        id="8823717160934178816",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id=_GEMINI_BATCH_INPUT,
+        object="batch",
+        status=status,
+        output_file_id="gs://bucket/out.jsonl",
+    )
+
+
+def _open_unmanaged_batch(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, _OneUnmanagedBatchRowTable]:
+    prisma_client, table = _unmanaged_batch_poller_setup(
+        monkeypatch,
+        track_unmanaged_batch_cost=True,
+        input_file_id=_GEMINI_BATCH_INPUT,
+        batch_processed=False,
+        status="validating",
+        deployed_model="gemini-3.5-flash-lite",
+    )
+    table.row.id = "job-unmanaged-1"
+    return prisma_client, table
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_status", ("completed", "failed"))
+async def test_retrieve_does_not_bill_an_unmanaged_batch_the_poller_already_billed(
+    monkeypatch: pytest.MonkeyPatch, provider_status: str
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
+
+    prisma_client, table = _open_unmanaged_batch(monkeypatch)
+    claimed: Final = await table.poller._claim_job_for_costing(table.row, _finished_unmanaged_batch(provider_status))
+    table.row.file_object = json.dumps({"id": "8823717160934178816", "status": provider_status})
+
+    assert claimed is True
+    assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is True
+    assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished_without_billing", ("retired", "finalized"))
+async def test_retrieve_still_bills_an_unmanaged_batch_the_poller_finished_without_billing(
+    monkeypatch: pytest.MonkeyPatch, finished_without_billing: str
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
+
+    prisma_client, table = _open_unmanaged_batch(monkeypatch)
+    if finished_without_billing == "retired":
+        await table.poller._retire_job(table.row, "provider batch disappeared")
+    else:
+        finalized: Final = await table.poller._finalize_unbilled_terminal_job(
+            table.row,
+            _finished_unmanaged_batch("completed").model_copy(update={"output_file_id": None}),
+        )
+        assert finalized is True
+
+    assert table.row.batch_processed is True
+    assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is False
 
 
 _PAST_THE_GIVE_UP_AGE: Final = timedelta(days=15)

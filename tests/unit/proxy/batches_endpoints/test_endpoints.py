@@ -3608,6 +3608,65 @@ async def test_retrieve__unmanaged_batch_defers_cost_only_to_a_poller_that_bills
     assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is left_to_the_poller
 
 
+def _logging_flag(retrieve_harness: RetrieveHarness) -> bool | None:
+    metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
+    flag: Final = metadata.get("batch_ignore_default_logging")
+    return flag if isinstance(flag, bool) else None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_status", ("completed", "failed"))
+async def test_retrieve_skips_the_spend_row_after_the_poller_billed_an_unmanaged_batch(
+    retrieve_harness: RetrieveHarness, monkeypatch: pytest.MonkeyPatch, provider_status: str
+):
+    from tests.unit.proxy.openai_files_endpoint.test_files_common_utils import (
+        _finished_unmanaged_batch,
+        _open_unmanaged_batch,
+    )
+
+    prisma_client, table = _open_unmanaged_batch(monkeypatch)
+    await table.poller._claim_job_for_costing(table.row, _finished_unmanaged_batch(provider_status))
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id="8823717160934178816", status=provider_status, output_file_id="gs://bucket/out"
+    )
+
+    await call_retrieve(retrieve_harness, "8823717160934178816", provider="vertex_ai")
+    first_retrieve_skips_logging: Final = _logging_flag(retrieve_harness)
+    await call_retrieve(retrieve_harness, "8823717160934178816", provider="vertex_ai")
+    second_retrieve_skips_logging: Final = _logging_flag(retrieve_harness)
+
+    assert (first_retrieve_skips_logging, second_retrieve_skips_logging) == (True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished_without_billing", ("retired", "finalized"))
+async def test_retrieve_logs_the_spend_row_when_the_poller_finished_without_billing(
+    retrieve_harness: RetrieveHarness, monkeypatch: pytest.MonkeyPatch, finished_without_billing: str
+):
+    from tests.unit.proxy.openai_files_endpoint.test_files_common_utils import (
+        _finished_unmanaged_batch,
+        _open_unmanaged_batch,
+    )
+
+    prisma_client, table = _open_unmanaged_batch(monkeypatch)
+    if finished_without_billing == "retired":
+        await table.poller._retire_job(table.row, "provider batch disappeared")
+    else:
+        await table.poller._finalize_unbilled_terminal_job(
+            table.row,
+            _finished_unmanaged_batch("completed").model_copy(update={"output_file_id": None}),
+        )
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id="8823717160934178816", status="completed", output_file_id="gs://bucket/out"
+    )
+
+    await call_retrieve(retrieve_harness, "8823717160934178816", provider="vertex_ai")
+
+    assert _logging_flag(retrieve_harness) is None
+
+
 def _key_restricted_to(*models: str) -> UserAPIKeyAuth:
     return UserAPIKeyAuth(api_key="sk-restricted", team_id="team-a", team_models=list(models), models=list(models))
 

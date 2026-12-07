@@ -1508,6 +1508,7 @@ model LiteLLM_ManagedObjectTable { // for batches or finetuning jobs which use t
   file_purpose String // either 'batch' or 'fine-tune'
   status String? // check if batch cost has been tracked
   batch_processed Boolean @default(false) // set to true by CheckBatchCost after cost is computed
+  batch_cost_billed Boolean @default(false) // true only after CheckBatchCost has written the spend row
   created_at DateTime @default(now())
   created_by String?
   team_id String?

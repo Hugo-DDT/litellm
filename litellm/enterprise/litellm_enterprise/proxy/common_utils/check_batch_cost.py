@@ -138,6 +138,7 @@ class CheckBatchCost:
         # Cached after the first poll cycle. Once we know the column is absent we skip
         # the guaranteed-failing primary query on every subsequent cycle.
         self._has_batch_processed_column: bool = True
+        self._has_batch_cost_billed_column: bool = True
         self.batch_processed_support_confirmed: bool = False
         self._poll_cursor: tuple[datetime, str] | None = None
         self._poll_before: datetime = clock()
@@ -153,6 +154,15 @@ class CheckBatchCost:
     def _is_missing_batch_processed_column_error(err: Exception) -> bool:
         message: Final = str(err).lower()
         return "batch_processed" in message or "unknown column" in message or "does not exist" in message
+
+    @staticmethod
+    def _is_missing_batch_cost_billed_column_error(err: Exception) -> bool:
+        return "batch_cost_billed" in str(err).lower()
+
+    def _recorded_batch_cost(self, recorded: bool) -> dict[str, bool]:
+        if not self._has_batch_cost_billed_column:
+            return {}
+        return {"batch_cost_billed": recorded}
 
     async def confirm_batch_processed_support(self) -> None:
         """
@@ -354,6 +364,9 @@ class CheckBatchCost:
         Called immediately before the spend log is written rather than before the results
         fetch, because batch_processed is also what holds off deletion of the files that
         fetch reads and what keeps an unbilled row selectable by the next poll cycle.
+        batch_cost_billed is set in this same update and cleared if the spend write is
+        released, so a later retrieve can tell this claim from a row the poller finished
+        without billing.
         """
         if not self._has_batch_processed_column:
             return True
@@ -366,9 +379,13 @@ class CheckBatchCost:
                     "batch_processed": True,
                     "status": response.status if response.status != "completed" else "complete",
                     "file_object": postgres_storable_json(response),
+                    **self._recorded_batch_cost(True),
                 },
             )
         except Exception as db_err:
+            if self._has_batch_cost_billed_column and self._is_missing_batch_cost_billed_column_error(db_err):
+                self._has_batch_cost_billed_column = False
+                return await self._claim_job_for_costing(job, response)
             verbose_proxy_logger.error(
                 f"CheckBatchCost: failed to claim job {job.id} for cost tracking: {db_err}"
             )
@@ -393,9 +410,14 @@ class CheckBatchCost:
                     "batch_processed": False,
                     "status": original_status,
                     "file_object": json.dumps(original_file_object),
+                    **self._recorded_batch_cost(False),
                 },
             )
         except Exception as db_err:
+            if self._has_batch_cost_billed_column and self._is_missing_batch_cost_billed_column_error(db_err):
+                self._has_batch_cost_billed_column = False
+                await self._release_job_claim(job, original_status, original_file_object)
+                return
             verbose_proxy_logger.error(
                 f"CheckBatchCost: failed to release the claim on job {job.id}, "
                 f"so its cost will not be retried: {db_err}"
@@ -570,7 +592,11 @@ class CheckBatchCost:
         return deployment_id, unified_object_id
 
     def owns_unmanaged_batch_cost(self, job: "ManagedObjectRow") -> bool:
-        if not self.tracks_unmanaged_batch_cost or job.batch_processed or job.status in UNPOLLED_BATCH_STATUSES:
+        if not self.tracks_unmanaged_batch_cost:
+            return False
+        if getattr(job, "batch_cost_billed", False) is True:
+            return True
+        if job.batch_processed or job.status in UNPOLLED_BATCH_STATUSES:
             return False
         unmanaged_model: Final = self._unmanaged_batch_model(job)
         if unmanaged_model is None or self._is_unfinished_past_give_up_age(job):
